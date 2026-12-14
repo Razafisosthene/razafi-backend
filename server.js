@@ -43844,6 +43844,19 @@ const radiusAccountingD79 = (() => {
     if (!/^\d{1,10}$/.test(String(x)) || BigInt(x)>4294967295n) throw Error("counter");
     return BigInt(x);
   };
+  // D7.14-B: FreeRADIUS 3.2.5 rlm_rest date encoding; only Event-Timestamp.
+  const eventEpoch = x => {
+    if (typeof x !== "string") return uint(x);
+    const m = /^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) ( ?[1-9]|0[1-9]|[12][0-9]|3[01]) ([0-9]{4}) ([01][0-9]|2[0-3]):([0-5][0-9]):([0-5][0-9]) UTC$/.exec(x);
+    if (!m || m[0] !== x) return uint(x);
+    const month = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"].indexOf(m[1]);
+    const day=Number(m[2]), year=Number(m[3]), hour=Number(m[4]), minute=Number(m[5]), second=Number(m[6]);
+    if (year<1970 || year>2106) throw Error("event_time");
+    const ms=Date.UTC(year,month,day,hour,minute,second), d=new Date(ms);
+    if(d.getUTCFullYear()!==year || d.getUTCMonth()!==month || d.getUTCDate()!==day ||
+       d.getUTCHours()!==hour || d.getUTCMinutes()!==minute || d.getUTCSeconds()!==second) throw Error("event_time");
+    return uint(ms/1000); // same uint32 range as numeric timestamps
+  };
   const NAS = "razafi-pool-4", POOL = "573b4f84-3c5a-4bc1-9132-27613e8ccb57";
   function enabled(client, env=process.env) {
     return !!client && env.RAZAFI_ACCOUNTING_D79 === "MANANJARY_SHADOW" &&
@@ -43888,7 +43901,7 @@ const radiusAccountingD79 = (() => {
       p.p_status=({start:"start","interim-update":"interim",stop:"stop"})[String(field("Acct-Status-Type","acct_status_type")??"").toLowerCase()]||null;
       p.p_in=counter(field("Acct-Input-Octets","acct_input_octets"),field("Acct-Input-Gigawords","acct_input_gigawords"));
       p.p_out=counter(field("Acct-Output-Octets","acct_output_octets"),field("Acct-Output-Gigawords","acct_output_gigawords"));
-      const ev=uint(field("Event-Timestamp","event_timestamp")), delay=uint(field("Acct-Delay-Time","acct_delay_time")), received=uint(scalar(b["Tmp-String-1"]));
+      const ev=eventEpoch(field("Event-Timestamp","event_timestamp")), delay=uint(field("Acct-Delay-Time","acct_delay_time")), received=uint(scalar(b["Tmp-String-1"]));
       if(received!==null && ((delay!==null && delay>received)||(ev!==null && ev>received+300n)||(ev!==null && delay!==null && (ev-(received-delay)>300n || (received-delay)-ev>300n)))) reason="time_conflict";
       if((ev!==null||delay!==null)&&received===null)reason="time_unverified";
       uint(field("Acct-Session-Time","acct_session_time"));
