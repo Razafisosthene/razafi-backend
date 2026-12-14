@@ -43823,6 +43823,122 @@ function isAllowedRadiusCaller(req) {
 }
 
 
+const radiusAccountingD79 = (() => {
+  const q = []; let running = false, pending = 0;
+  const limit = 128;
+  const scalar = x => {
+    if (x && typeof x === "object" && !Array.isArray(x)) x = x.value;
+    if (Array.isArray(x)) x = x.length === 1 ? x[0] : undefined;
+    return typeof x === "string" || typeof x === "number" ? x : undefined;
+  };
+  const get = (b,a,c) => {
+    const x=scalar(b[a]), y=scalar(b[c]);
+    if ((b[a]!=null && x===undefined)||(b[c]!=null && y===undefined)) throw Error("malformed");
+    if (b[a]!=null && b[c]!=null && (x===undefined || y===undefined || String(x)!==String(y))) throw Error("ambiguous");
+    return x ?? y;
+  };
+  const str = x => typeof x==="string" && /^[!-~]{1,128}$/.test(x) ? x : null;
+  const mac = x => typeof x==="string" && /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(x) ? x.toLowerCase() : null;
+  const uint = x => {
+    if (x==null || x==="") return null;
+    if (!/^\d{1,10}$/.test(String(x)) || BigInt(x)>4294967295n) throw Error("counter");
+    return BigInt(x);
+  };
+  const NAS = "razafi-pool-4", POOL = "573b4f84-3c5a-4bc1-9132-27613e8ccb57";
+  function enabled(client, env=process.env) {
+    return !!client && env.RAZAFI_ACCOUNTING_D79 === "MANANJARY_SHADOW" &&
+      /^[a-f0-9]{64}$/.test(env.RAZAFI_D79_SECRET || "") &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(env.RAZAFI_D79_VOUCHER_ID || "") &&
+      !!str(env.RAZAFI_D79_VOUCHER_CODE) && !!mac(env.RAZAFI_D79_MAC);
+  }
+  function eligible(req, client, env=process.env) {
+    try {
+      const b=req.body||{};
+      return enabled(client,env) && isAllowedRadiusCaller(req) &&
+        typeof req.headers["x-razafi-d79-secret"]==="string" &&
+        safeEqual(req.headers["x-razafi-d79-secret"],env.RAZAFI_D79_SECRET) &&
+        req.headers["x-razafi-d79-client"]==="mananjary-d79" &&
+        get(b,"NAS-Identifier","nas_id")===NAS &&
+        get(b,"User-Name","username")===env.RAZAFI_D79_VOUCHER_CODE &&
+        mac(get(b,"Calling-Station-Id","calling_station_id"))===mac(env.RAZAFI_D79_MAC);
+    } catch (_) {return false;}
+  }
+  function normalize(b) {
+    let reason=null;
+    const field=(a,c)=>get(b,a,c);
+    const counter=(oct,gw)=>{
+      const l=uint(oct), h=uint(gw);
+      if(l===null || h===null) return null; // missing not zero
+      const v=(h<<32n)+l;
+      if(v>9223372036854775807n)throw Error("overflow");
+      return v.toString();
+    };
+    const p={p_enabled:true,p_nas:null,p_sid:null,p_class_hex:null,p_unique:null,p_code:null,p_mac:null,p_status:null,p_in:null,p_out:null,p_reason:null};
+    try {
+      p.p_nas=str(field("NAS-Identifier","nas_id"));
+      p.p_sid=str(field("Acct-Session-Id","acct_session_id"));
+      const c=scalar(b.Class);
+      if (b.Class!=null && c===undefined) throw Error("malformed_class");
+      if (typeof c==="string" && /^0x[0-9a-f]{72}$/i.test(c)) p.p_class_hex=c.slice(2).toLowerCase();
+      else if(typeof c==="string" && /^rz1:[a-f0-9]{32}$/.test(c)) p.p_class_hex=Buffer.from(c,"ascii").toString("hex");
+      if(p.p_class_hex && /^727a313a(?:3[0-9]|6[1-6]){32}$/.test(p.p_class_hex) && p.p_sid)
+        p.p_unique=crypto.createHash("md5").update(Buffer.from(p.p_class_hex,"hex").toString("ascii").slice(4)+","+p.p_sid).digest("hex");
+      p.p_code=str(field("User-Name","username"));
+      p.p_mac=mac(field("Calling-Station-Id","calling_station_id"));
+      p.p_status=({start:"start","interim-update":"interim",stop:"stop"})[String(field("Acct-Status-Type","acct_status_type")??"").toLowerCase()]||null;
+      p.p_in=counter(field("Acct-Input-Octets","acct_input_octets"),field("Acct-Input-Gigawords","acct_input_gigawords"));
+      p.p_out=counter(field("Acct-Output-Octets","acct_output_octets"),field("Acct-Output-Gigawords","acct_output_gigawords"));
+      const ev=uint(field("Event-Timestamp","event_timestamp")), delay=uint(field("Acct-Delay-Time","acct_delay_time")), received=uint(scalar(b["Tmp-String-1"]));
+      if(received!==null && ((delay!==null && delay>received)||(ev!==null && ev>received+300n)||(ev!==null && delay!==null && (ev-(received-delay)>300n || (received-delay)-ev>300n)))) reason="time_conflict";
+      if((ev!==null||delay!==null)&&received===null)reason="time_unverified";
+      uint(field("Acct-Session-Time","acct_session_time"));
+    } catch (_) {reason="invalid_packet";}
+    p.p_reason=reason;return p;
+  }
+  async function issue(req,client,a,reply,env=process.env) {
+    if(!eligible(req,client,env) || a.entity_type!=="voucher_session" || Object.hasOwn(reply,"reply:Class") || pending>=limit) return reply;
+    const b=req.body||{}, vector=scalar(b["Tmp-String-0"]);
+    if(typeof vector!=="string" || !/^0x[a-f0-9]{32}$/i.test(vector) ||
+       a.nas_id!==NAS || a.pool_id!==POOL || a.metadata?.target_pool_id!==POOL ||
+       a.metadata?.bonus_v2!==false || a.entity_id!==env.RAZAFI_D79_VOUCHER_ID ||
+       a.code!==env.RAZAFI_D79_VOUCHER_CODE || mac(a.client_mac)!==mac(env.RAZAFI_D79_MAC)) return reply;
+    const attempt=crypto.createHash("sha256").update(JSON.stringify(["rz-auth-v1","mananjary-d79",NAS,vector.slice(2).toLowerCase()])).digest("hex");
+    if(typeof attempt!=="string" || !/^[a-f0-9]{64}$/.test(attempt)||!str(a.nas_id)||!mac(a.client_mac)||!str(a.code)||! /^[0-9a-f-]{36}$/i.test(a.entity_id||""))return reply;
+    pending++;
+    try {
+      const {data,error}=await rpc(client,"issue_d73e",{p_enabled:true,p_nas:a.nas_id,p_attempt:attempt,p_uuid:a.entity_id,p_code:a.code,p_mac:mac(a.client_mac)});
+      const r=Array.isArray(data)&&data.length===1?data[0]:null;
+      if(error||r?.outcome!=="issued"||typeof r.class_hex!=="string"||!/^727a313a(?:3[0-9]|6[1-6]){32}$/.test(r.class_hex))return reply;
+      // ASCII representation is a candidate; actual rlm_rest octets encoding needs D7.4.
+      return {...reply,"reply:Class":{op:":=",value:["0x"+r.class_hex]}};
+    } catch (_) {console.warn("[radius-d79] issue_failed");return reply;}
+    finally {pending--;}
+  }
+  async function rpc(client,name,p){
+    const controller=new AbortController();let timer;
+    try {
+      const call=client.schema("public").rpc(name==="issue_d73e"?"razafi_d79_issue":"razafi_d79_ingest",p);
+      // Real PostgREST supports abortSignal; mocks implement same contract.
+      const request=call.abortSignal(controller.signal);
+      return await Promise.race([request,new Promise((_,reject)=>{timer=setTimeout(()=>{controller.abort();reject(Error("timeout"));},1500);})]);
+    } finally {clearTimeout(timer);}
+  }
+  async function drain(){
+    if(running)return;running=true;
+    try{while(q.length){
+      const {client,p}=q.shift();
+      try{const {data,error}=await rpc(client,"ingest_d73f",p);if(error)console.warn("[radius-d79] ingress_failed");else if(data!=="accepted"&&data!=="enrolled")console.warn("[radius-d79] quarantined");}
+      catch(_){console.warn("[radius-d79] transport_failed");}
+    }}finally{running=false;}
+  }
+  function offer(req,client,env=process.env){
+    if(!eligible(req,client,env))return;
+    if(q.length>=limit){console.warn("[radius-d79] queue_full_shadow_loss");return;}
+    try{q.push({client,p:normalize(req.body||{})});void drain();}catch(_){console.warn("[radius-d79] offer_failed");}
+  }
+  return {issue,offer,normalize,enabled,idle:()=>!running&&!q.length};
+})();
+
 app.post("/api/radius/authorize", async (req, res) => {
   try {
 
@@ -43883,6 +43999,7 @@ app.post("/api/radius/authorize", async (req, res) => {
           });
         }
       } catch (_) {}
+      try { replyExtra = await radiusAccountingD79.issue(req, supabase, {...auditExtra, code: voucherCode}, replyExtra); } catch (_) { console.warn("[radius-d79] issue_failed"); }
       return res.status(200).json({
         "control:Auth-Type": "Accept",
         // CHAP validation needs this:
@@ -44751,6 +44868,8 @@ app.post("/api/radius/accounting", async (req, res) => {
     if (!isAllowedRadiusCaller(req)) {
       return res.status(403).json({});
     }
+
+    try { radiusAccountingD79.offer(req, supabase); } catch (_) { console.warn("[radius-d79] offer_failed"); }
 
     // rlm_rest sometimes wraps values like: { "value": "..." }
     function v(x) {
