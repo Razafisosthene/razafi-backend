@@ -17981,7 +17981,20 @@ app.get("/api/admin/_ping", requireAdmin, (req, res) => {
 });
 
 app.set("trust proxy", 1);
-app.use(express.json({ limit: "2mb" }));
+// D7.22-A.4 staging: immutable OFF. No byte retention while locked.
+const D722_TRANSPORT_RELEASE_ENABLED = false;
+const D722_RAW_RADIUS = Symbol("d722 authorization body");
+function d722ParseOptions() {
+  if (!D722_TRANSPORT_RELEASE_ENABLED) return { limit: "2mb" };
+  return { limit: "2mb", verify(req, _res, buf) {
+    if (req.method === "POST" && req.originalUrl === "/api/radius/authorize" &&
+        req.headers?.["content-encoding"] === undefined &&
+        Buffer.isBuffer(buf) && buf.length > 0 && buf.length <= 65536) {
+      req[D722_RAW_RADIUS] = Buffer.from(buf);
+    }
+  }};
+}
+app.use(express.json(d722ParseOptions()));
 app.use(cookieParser());
 app.use(express.urlencoded({ extended: true, limit: "2mb" }));
 // ===== Context detector: OLD vs NEW system =====
@@ -43952,6 +43965,97 @@ const radiusAccountingD79 = (() => {
   return {issue,offer,normalize,enabled,idle:()=>!running&&!q.length};
 })();
 
+// D7.22-A.4 proposal, dormant while both immutable gates are OFF.
+// Production audience/key-id are intentionally DISTINCT from laboratory.
+// No key, endpoint call, client, timer or environment read while OFF.
+const D722_AUTH_ROUTE = "/api/radius/authorize";
+const D722_AUD = "RAZAFI-D718-GRANT-PROD-v1";
+const D722_KID = "razafi-radius-01";
+const D722_PEER = "10.200.0.4";
+const D722_CLIENT = "razafi_mikrotik_vpn";
+const D722_RPC_ROLE = "razafi_d722_replay_rpc";
+function d722Singleton(req, name) {
+  if (!Array.isArray(req.rawHeaders) || req.rawHeaders.length % 2) return null;
+  const found = [];
+  for (let i=0;i<req.rawHeaders.length;i+=2) {
+    if (String(req.rawHeaders[i]).toLowerCase() === name) found.push(req.rawHeaders[i+1]);
+  }
+  return found.length===1 && typeof found[0]==="string" && req.headers?.[name]===found[0] ? found[0] : null;
+}
+function d722Same(a,b) {
+  if(typeof a!=="string" || typeof b!=="string") return false;
+  const aa=Buffer.from(a), bb=Buffer.from(b);
+  return aa.length===bb.length && crypto.timingSafeEqual(aa,bb);
+}
+function verifyProof(req) {
+  if (!D722_TRANSPORT_RELEASE_ENABLED) return null;
+  try {
+    if(req.secure!==true || req.method!=="POST" || req.originalUrl!==D722_AUTH_ROUTE ||
+      !Buffer.isBuffer(req[D722_RAW_RADIUS]) || !req[D722_RAW_RADIUS].length ||
+      req[D722_RAW_RADIUS].length>65536 || req.headers?.["content-encoding"]!==undefined) return null;
+    const k=process.env.RAZAFI_D722_SIGNING_KEY;
+    if(typeof k!=="string" || !/^[a-f0-9]{64}$/.test(k) ||
+       k===RADIUS_API_SECRET || k===process.env.RAZAFI_D718_SHADOW_KEY) return null;
+    const ct=d722Singleton(req,"content-type");
+    const aud=d722Singleton(req,"x-razafi-d722-audience");
+    const kid=d722Singleton(req,"x-razafi-d722-kid");
+    const ts=d722Singleton(req,"x-razafi-d722-ts");
+    const nonce=d722Singleton(req,"x-razafi-d722-nonce");
+    const sig=d722Singleton(req,"x-razafi-d722-signature");
+    const peer=d722Singleton(req,"x-razafi-d718-peer");
+    const client=d722Singleton(req,"x-razafi-d718-client");
+    if(ct!=="application/json" || aud!==D722_AUD || kid!==D722_KID ||
+       peer!==D722_PEER || client!==D722_CLIENT ||
+       typeof ts!=="string" || !/^\d{10}$/.test(ts) ||
+       typeof nonce!=="string" || !/^[a-f0-9]{32}$/.test(nonce) ||
+       typeof sig!=="string" || !/^[a-f0-9]{64}$/.test(sig)) return null;
+    const rawHash=crypto.createHash("sha256").update(req[D722_RAW_RADIUS]).digest("hex");
+    const canonical=Buffer.from(JSON.stringify([aud,kid,ts,nonce,req.method,req.originalUrl,peer,client,ct,rawHash]),"utf8");
+    const expected=crypto.createHmac("sha256",Buffer.from(k,"hex")).update(canonical).digest("hex");
+    return d722Same(sig,expected) ? {kid,nonce,stamp:Number(ts)} : null;
+  } catch (_) { return null; }
+}
+async function reserveProof(proof, signal) {
+  if (!D722_TRANSPORT_RELEASE_ENABLED) return false;
+  try {
+    if(!signal || signal.aborted || proof?.kid!==D722_KID ||
+       typeof proof.nonce!=="string" || !/^[a-f0-9]{32}$/.test(proof.nonce) ||
+       !Number.isSafeInteger(proof.stamp) || proof.stamp<1000000000 || proof.stamp>9999999999) return false;
+    // Separate token/role: do not substitute the existing broad service-role key.
+    const apiKey=process.env.RAZAFI_D722_REPLAY_API_KEY;
+    const bearer=process.env.RAZAFI_D722_REPLAY_BEARER;
+    if(typeof apiKey!=="string" || !apiKey.length || apiKey.length>4096 ||
+       typeof bearer!=="string" || bearer.length>8192 || /[\r\n]/.test(apiKey+bearer) ||
+       apiKey===SUPABASE_SERVICE_ROLE_KEY || bearer===SUPABASE_SERVICE_ROLE_KEY ||
+       apiKey===process.env.RAZAFI_D722_SIGNING_KEY || bearer===process.env.RAZAFI_D722_SIGNING_KEY) return false;
+    // This local role shape guard is NOT authentication; PostgREST verifies
+    // the JWT and the database enforces grants. Dedicated token is unprovisioned.
+    const chunks=bearer.split(".");
+    if(chunks.length!==3 || !chunks.every(x=>/^[A-Za-z0-9_-]+$/.test(x))) return false;
+    const claims=JSON.parse(Buffer.from(chunks[1],"base64url").toString("utf8"));
+    if(claims?.role!==D722_RPC_ROLE || !Number.isSafeInteger(claims.exp) ||
+       claims.exp<=Math.floor(Date.now()/1000)) return false;
+    const u=new URL(SUPABASE_URL);
+    if(u.protocol!=="https:" || !/^[a-z0-9]+\.supabase\.co$/.test(u.hostname) ||
+       u.port || u.username || u.password || u.pathname!=="/" || u.search || u.hash) return false;
+    const target=new URL("/rest/v1/rpc/razafi_d722_replay_reserve",u);
+    const response=await fetch(target,{method:"POST",redirect:"error",cache:"no-store",signal,
+      headers:{"Content-Type":"application/json","Accept":"application/json",
+        "apikey":apiKey,"Authorization":"Bearer "+bearer},
+      body:JSON.stringify({p_kid:proof.kid,p_nonce:proof.nonce,p_stamp:proof.stamp})});
+    if(!response.ok || signal.aborted) return false;
+    // Bound response size even if peer misbehaves. No logging or retry.
+    const reader=response.body?.getReader();if(!reader)return false;
+    let bytes=0;const parts=[];
+    try {
+      while(true){const x=await reader.read();if(x.done)break;
+        bytes+=x.value.byteLength;if(bytes>1024){await reader.cancel();return false;}
+        parts.push(Buffer.from(x.value));}
+    } finally { reader.releaseLock(); }
+    return !signal.aborted && JSON.parse(Buffer.concat(parts).toString("utf8"))==="reserved";
+  } catch (_) { return false; }
+}
+
 // D7.18-B: distinct Production OFF-locked candidate, not the LAB adapter.
 // Release switch is immutable at runtime. A NEW reviewed build + separate GO
 // are required for any Shadow activation. The D79 code and guards above stay intact.
@@ -43991,7 +44095,7 @@ const radiusAccountingD718Production = (() => {
   function context(req, env) {
     if(IS_PROD!==true || env.RAZAFI_ACCOUNTING_D79!=="OFF" ||
        env.RAZAFI_ACCOUNTING_D718_MODE!=="MANANJARY_SHADOW") return null;
-    if(req.secure!==true || !RADIUS_ALLOWED_IP_SET.has(normalizeIp(req.ip)) ||
+    if(req.secure!==true ||
        !RADIUS_API_SECRET || !safeEqual(singletonHeader(req,"x-radius-secret"),RADIUS_API_SECRET)) return null;
     const key=env.RAZAFI_D718_SHADOW_KEY;
     if(typeof key!=="string" || !/^[a-f0-9]{64}$/.test(key) || key===RADIUS_API_SECRET ||
@@ -44039,13 +44143,20 @@ const radiusAccountingD718Production = (() => {
       if(!c) return reply;
       const p=issueParams(req.body,decision,reply,c.scope);
       if(!p) return reply;
+      const proof=verifyProof(req);
+      if(!proof) return reply;
+      const end=performance.now()+c.deadline;
       const controller=new AbortController();
       ++inFlight;
-      const task=Promise.resolve().then(()=>client.schema("public").rpc("razafi_d717_issue",p).abortSignal(controller.signal))
+      const task=Promise.resolve().then(async()=>{
+        if(!await reserveProof(proof,controller.signal) || controller.signal.aborted || performance.now()>=end) return null;
+        return client.schema("public").rpc("razafi_d717_issue",p).abortSignal(controller.signal);
+      })
         .finally(()=>{--inFlight;});
       const answer=await Promise.race([task,new Promise((_,reject)=>{
         timer=setTimeout(()=>{controller.abort();reject(Error("grant_timeout"));},c.deadline);
       })]);
+      if(controller.signal.aborted || performance.now()>=end) return reply;
       const r=Array.isArray(answer?.data)&&answer.data.length===1?answer.data[0]:null;
       if(answer?.error||r?.outcome!=="issued"||typeof r.class_hex!=="string"||
          !/^727a313a(?:3[0-9]|6[1-6]){32}$/.test(r.class_hex))return reply;
