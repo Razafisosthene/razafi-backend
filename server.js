@@ -17982,7 +17982,7 @@ app.get("/api/admin/_ping", requireAdmin, (req, res) => {
 
 app.set("trust proxy", 1);
 // D7.22-A.4 staging: immutable OFF. No byte retention while locked.
-const D722_TRANSPORT_RELEASE_ENABLED = false;
+const D722_TRANSPORT_RELEASE_ENABLED = true;
 const D722_RAW_RADIUS = Symbol("d722 authorization body");
 function d722ParseOptions() {
   if (!D722_TRANSPORT_RELEASE_ENABLED) return { limit: "2mb" };
@@ -43973,7 +43973,7 @@ const D722_AUD = "RAZAFI-D718-GRANT-PROD-v1";
 const D722_KID = "razafi-radius-01";
 const D722_PEER = "10.200.0.4";
 const D722_CLIENT = "razafi_mikrotik_vpn";
-const D722_RPC_ROLE = "razafi_d722_replay_rpc";
+// D7.22-C: no new authenticator role mapping.
 function d722Singleton(req, name) {
   if (!Array.isArray(req.rawHeaders) || req.rawHeaders.length % 2) return null;
   const found = [];
@@ -44021,28 +44021,28 @@ async function reserveProof(proof, signal) {
     if(!signal || signal.aborted || proof?.kid!==D722_KID ||
        typeof proof.nonce!=="string" || !/^[a-f0-9]{32}$/.test(proof.nonce) ||
        !Number.isSafeInteger(proof.stamp) || proof.stamp<1000000000 || proof.stamp>9999999999) return false;
-    // Separate token/role: do not substitute the existing broad service-role key.
-    const apiKey=process.env.RAZAFI_D722_REPLAY_API_KEY;
-    const bearer=process.env.RAZAFI_D722_REPLAY_BEARER;
-    if(typeof apiKey!=="string" || !apiKey.length || apiKey.length>4096 ||
-       typeof bearer!=="string" || bearer.length>8192 || /[\r\n]/.test(apiKey+bearer) ||
-       apiKey===SUPABASE_SERVICE_ROLE_KEY || bearer===SUPABASE_SERVICE_ROLE_KEY ||
-       apiKey===process.env.RAZAFI_D722_SIGNING_KEY || bearer===process.env.RAZAFI_D722_SIGNING_KEY) return false;
-    // This local role shape guard is NOT authentication; PostgREST verifies
-    // the JWT and the database enforces grants. Dedicated token is unprovisioned.
-    const chunks=bearer.split(".");
-    if(chunks.length!==3 || !chunks.every(x=>/^[A-Za-z0-9_-]+$/.test(x))) return false;
-    const claims=JSON.parse(Buffer.from(chunks[1],"base64url").toString("utf8"));
-    if(claims?.role!==D722_RPC_ROLE || !Number.isSafeInteger(claims.exp) ||
-       claims.exp<=Math.floor(Date.now()/1000)) return false;
+    // D7.22-C: operator-approved reuse of existing server credential only.
+    const key=SUPABASE_SERVICE_ROLE_KEY;
+    if(typeof key!=="string" || !key.length || key.length>8192 || /[\r\n]/.test(key) ||
+       key===process.env.RAZAFI_D722_SIGNING_KEY || key===process.env.RAZAFI_D718_SHADOW_KEY ||
+       key===RADIUS_API_SECRET) return false;
+    const headers={"Content-Type":"application/json","Accept":"application/json","apikey":key};
+    if(/^sb_secret_[A-Za-z0-9_-]+$/.test(key)) {
+      // Opaque server API keys are not JWTs.
+    } else {
+      const chunks=key.split(".");
+      if(chunks.length!==3 || !chunks.every(x=>/^[A-Za-z0-9_-]+$/.test(x))) return false;
+      const claims=JSON.parse(Buffer.from(chunks[1],"base64url").toString("utf8"));
+      if(claims?.role!=="service_role" || claims.ref!=="owqgbluagwwlopdbwvqn" ||
+         !Number.isSafeInteger(claims.exp) || claims.exp<=Math.floor(Date.now()/1000)) return false;
+      headers.Authorization="Bearer "+key;
+    }
     const u=new URL(SUPABASE_URL);
-    if(u.protocol!=="https:" || !/^[a-z0-9]+\.supabase\.co$/.test(u.hostname) ||
+    if(u.protocol!=="https:" || u.hostname!=="owqgbluagwwlopdbwvqn.supabase.co" ||
        u.port || u.username || u.password || u.pathname!=="/" || u.search || u.hash) return false;
     const target=new URL("/rest/v1/rpc/razafi_d722_replay_reserve",u);
     const response=await fetch(target,{method:"POST",redirect:"error",cache:"no-store",signal,
-      headers:{"Content-Type":"application/json","Accept":"application/json",
-        "apikey":apiKey,"Authorization":"Bearer "+bearer},
-      body:JSON.stringify({p_kid:proof.kid,p_nonce:proof.nonce,p_stamp:proof.stamp})});
+      headers,body:JSON.stringify({p_kid:proof.kid,p_nonce:proof.nonce,p_stamp:proof.stamp})});
     if(!response.ok || signal.aborted) return false;
     // Bound response size even if peer misbehaves. No logging or retry.
     const reader=response.body?.getReader();if(!reader)return false;
@@ -44060,7 +44060,7 @@ async function reserveProof(proof, signal) {
 // Release switch is immutable at runtime. A NEW reviewed build + separate GO
 // are required for any Shadow activation. The D79 code and guards above stay intact.
 const radiusAccountingD718Production = (() => {
-  const RELEASE_ENABLED = false;
+  const RELEASE_ENABLED = true;
   const NAS = "razafi-pool-4", PEER = "10.200.0.4";
   const POOL = "573b4f84-3c5a-4bc1-9132-27613e8ccb57";
   const CLIENT = "razafi_mikrotik_vpn";
