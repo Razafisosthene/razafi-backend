@@ -43952,6 +43952,111 @@ const radiusAccountingD79 = (() => {
   return {issue,offer,normalize,enabled,idle:()=>!running&&!q.length};
 })();
 
+// D7.18-B: distinct Production OFF-locked candidate, not the LAB adapter.
+// Release switch is immutable at runtime. A NEW reviewed build + separate GO
+// are required for any Shadow activation. The D79 code and guards above stay intact.
+const radiusAccountingD718Production = (() => {
+  const RELEASE_ENABLED = false;
+  const NAS = "razafi-pool-4", PEER = "10.200.0.4";
+  const POOL = "573b4f84-3c5a-4bc1-9132-27613e8ccb57";
+  const CLIENT = "razafi_mikrotik_vpn";
+  const uuid = x => typeof x === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(x);
+  const str = x => typeof x === "string" && /^[!-~]{1,128}$/.test(x);
+  const mac = x => typeof x === "string" && /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(x) ? x.toLowerCase() : null;
+  let inFlight = 0;
+  const scalar = x => {
+    if (x && typeof x === "object" && !Array.isArray(x)) x = x.value;
+    if (Array.isArray(x)) x = x.length === 1 ? x[0] : undefined;
+    return typeof x === "string" || typeof x === "number" ? x : undefined;
+  };
+  const get = (b,a,c) => {
+    const x=scalar(b[a]), y=scalar(b[c]);
+    if ((b[a]!=null && x===undefined)||(b[c]!=null && y===undefined)) throw Error("malformed");
+    if (b[a]!=null && b[c]!=null && (x===undefined || y===undefined || String(x)!==String(y))) throw Error("ambiguous");
+    return x ?? y;
+  };
+  function singletonHeader(req,name) {
+    if (!Array.isArray(req.rawHeaders) || req.rawHeaders.length % 2) return null;
+    const found = [];
+    for(let i=0;i<req.rawHeaders.length;i+=2) {
+      if(String(req.rawHeaders[i]).toLowerCase()===name) found.push(req.rawHeaders[i+1]);
+    }
+    return found.length===1 && typeof found[0]==="string" &&
+      req.headers?.[name]===found[0] ? found[0] : null;
+  }
+  // Dormant policy for later one-voucher MANANJARY Shadow, NOT authorized now.
+  // Trust only the already-derived Express caller, never raw XFF fallback.
+  // Real proxy provenance, secure transport, latency, independent adapter and
+  // external monitoring must be verified separately before an ON build.
+  function context(req, env) {
+    if(IS_PROD!==true || env.RAZAFI_ACCOUNTING_D79!=="OFF" ||
+       env.RAZAFI_ACCOUNTING_D718_MODE!=="MANANJARY_SHADOW") return null;
+    if(req.secure!==true || !RADIUS_ALLOWED_IP_SET.has(normalizeIp(req.ip)) ||
+       !RADIUS_API_SECRET || !safeEqual(singletonHeader(req,"x-radius-secret"),RADIUS_API_SECRET)) return null;
+    const key=env.RAZAFI_D718_SHADOW_KEY;
+    if(typeof key!=="string" || !/^[a-f0-9]{64}$/.test(key) || key===RADIUS_API_SECRET ||
+       !safeEqual(singletonHeader(req,"x-razafi-d718-key"),key) ||
+       singletonHeader(req,"x-razafi-d718-peer")!==PEER ||
+       singletonHeader(req,"x-razafi-d718-client")!==CLIENT) return null;
+    const deadline=env.RAZAFI_D718_GRANT_DEADLINE_MS;
+    // No production deadline default; maximum is a safety ceiling, NOT SLO.
+    if(typeof deadline!=="string" || !/^[1-9][0-9]{0,3}$/.test(deadline) ||
+       Number(deadline)>1500) return null;
+    const json=env.RAZAFI_D718_SCOPE_JSON;
+    if(typeof json!=="string" || json.length>2048) return null;
+    const s=JSON.parse(json);
+    if(JSON.stringify(s)!==json) return null; // exact compact JSON; no duplicate keys
+    if(!s || Array.isArray(s) || typeof s!=="object" ||
+       Object.keys(s).sort().join(",")!=="code,mac,nas,voucherId" ||
+       !uuid(s.voucherId) || !str(s.code) || !mac(s.mac) || mac(s.mac)!==s.mac || s.nas!==NAS) return null;
+    return {scope:s,deadline:Number(deadline)};
+  }
+  function issueParams(body, decision, reply, scope) {
+    if(!body || typeof body!=="object" || !reply || typeof reply!=="object" ||
+       Array.isArray(body) || Array.isArray(reply) ||
+       Object.hasOwn(body,"Class") || Object.hasOwn(body,"reply:Class") ||
+       Object.hasOwn(reply,"reply:Class")) return null;
+    if(get(body,"NAS-Identifier","nas_id")!==NAS ||
+       get(body,"User-Name","username")!==scope.code ||
+       mac(get(body,"Calling-Station-Id","calling_station_id"))!==scope.mac ||
+       decision?.accepted!==true || decision.entity_type!=="voucher_session" ||
+       decision.entity_id!==scope.voucherId || decision.nas_id!==NAS ||
+       decision.pool_id!==POOL || decision.metadata?.target_pool_id!==POOL ||
+       decision.metadata?.bonus_v2!==false || decision.code!==scope.code ||
+       mac(decision.client_mac)!==scope.mac) return null;
+    const vector=scalar(body["Tmp-String-0"]);
+    if(typeof vector!=="string" || !/^0x[a-f0-9]{32}$/i.test(vector)) return null;
+    const attempt=crypto.createHash("sha256").update(JSON.stringify(["rz-auth-d717",NAS,PEER,vector.slice(2).toLowerCase()])).digest("hex");
+    return {p_enabled:true,p_nas:NAS,p_attempt:attempt,p_uuid:scope.voucherId,p_code:scope.code,p_mac:scope.mac};
+  }
+  async function afterV1Accept(req,client,decision,reply) {
+    // No environment, request, body, secret, RPC, timer or network read while OFF.
+    if(!RELEASE_ENABLED) return reply;
+    let timer;
+    try {
+      if(!client || inFlight!==0) return reply;
+      const c=context(req,process.env);
+      if(!c) return reply;
+      const p=issueParams(req.body,decision,reply,c.scope);
+      if(!p) return reply;
+      const controller=new AbortController();
+      ++inFlight;
+      const task=Promise.resolve().then(()=>client.schema("public").rpc("razafi_d717_issue",p).abortSignal(controller.signal))
+        .finally(()=>{--inFlight;});
+      const answer=await Promise.race([task,new Promise((_,reject)=>{
+        timer=setTimeout(()=>{controller.abort();reject(Error("grant_timeout"));},c.deadline);
+      })]);
+      const r=Array.isArray(answer?.data)&&answer.data.length===1?answer.data[0]:null;
+      if(answer?.error||r?.outcome!=="issued"||typeof r.class_hex!=="string"||
+         !/^727a313a(?:3[0-9]|6[1-6]){32}$/.test(r.class_hex))return reply;
+      return {...reply,"reply:Class":{op:":=",value:["0x"+r.class_hex]}};
+    } catch (_) {
+      return reply; // established V1 decision always wins
+    } finally {if(timer!==undefined)clearTimeout(timer);}
+  }
+  return Object.freeze({releaseEnabled:RELEASE_ENABLED,afterV1Accept});
+})();
+
 app.post("/api/radius/authorize", async (req, res) => {
   try {
 
@@ -44013,6 +44118,10 @@ app.post("/api/radius/authorize", async (req, res) => {
         }
       } catch (_) {}
       try { replyExtra = await radiusAccountingD79.issue(req, supabase, {...auditExtra, code: voucherCode}, replyExtra); } catch (_) { console.warn("[radius-d79] issue_failed"); }
+      // D7.18-B hard OFF; no async call and no extra decision while locked.
+      if (radiusAccountingD718Production.releaseEnabled) {
+        try { replyExtra = await radiusAccountingD718Production.afterV1Accept(req, supabase, {...auditExtra, accepted:true, code:voucherCode}, replyExtra); } catch (_) { /* never change V1 */ }
+      }
       return res.status(200).json({
         "control:Auth-Type": "Accept",
         // CHAP validation needs this:
