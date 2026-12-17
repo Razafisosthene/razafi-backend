@@ -17982,7 +17982,7 @@ app.get("/api/admin/_ping", requireAdmin, (req, res) => {
 
 app.set("trust proxy", 1);
 // D7.22-A.4 staging: immutable OFF. No byte retention while locked.
-const D722_TRANSPORT_RELEASE_ENABLED = true;
+const D722_TRANSPORT_RELEASE_ENABLED = false;
 const D722_RAW_RADIUS = Symbol("d722 authorization body");
 function d722ParseOptions() {
   if (!D722_TRANSPORT_RELEASE_ENABLED) return { limit: "2mb" };
@@ -43987,15 +43987,68 @@ function d722Same(a,b) {
   const aa=Buffer.from(a), bb=Buffer.from(b);
   return aa.length===bb.length && crypto.timingSafeEqual(aa,bb);
 }
-function verifyProof(req) {
+
+// D7.28 LAB review: strict, bounded, optional stage diagnostics.
+// Only accepted V1 requests on pool 4, either the exact configured voucher or
+// an attempted adapter header. No request values are emitted.
+function d728ScopeJSON(value) {
+  if(typeof value!=="string" || value.length>2048) return null;
+  // The .env import can retain exactly one literal single-quote pair.
+  // Parse only the compact canonical inner JSON; no trim, no broad coercion.
+  const quoted=value.length>=2 && value[0]==="'" && value[value.length-1]==="'";
+  const inner=quoted ? value.slice(1,-1) : value;
+  try {
+    const v=JSON.parse(inner);
+    return v && !Array.isArray(v) && typeof v==="object" &&
+           JSON.stringify(v)===inner ? v : null;
+  } catch (_) { return null; }
+}
+let d728DiagWindow=0,d728DiagCount=0;
+const D728_STAGES=new Set([
+  "backend_enter","adapter_headers_absent","context_mode","context_v1_transport",
+  "context_shadow_header","context_deadline","context_scope_json","context_scope_shape",
+  "params_shape","params_identity","params_vector","params_exception","proof_transport",
+  "proof_key","proof_headers","proof_signature","proof_exception","reserve_input",
+  "reserve_credential","reserve_target","reserve_http","reserve_response",
+  "reserve_exception","reserve_off","reserve_clock","reserve_stale","reserve_replay",
+  "reserve_full","reserve_invalid","reserve_ok","grant_busy","grant_deadline",
+  "grant_response","grant_issued","grant_exception"
+]);
+function d728MakeTrace(req,decision,env) {
+  const noop=()=>{};
+  try {
+    if(env.RAZAFI_D728_DIAG!=="ON" || decision?.accepted!==true ||
+       decision.nas_id!=="razafi-pool-4" ||
+       decision.pool_id!=="573b4f84-3c5a-4bc1-9132-27613e8ccb57") return noop;
+    const p=d728ScopeJSON(env.RAZAFI_D718_SCOPE_JSON);
+    const scoped=p && p.voucherId===decision.entity_id && p.code===decision.code &&
+      typeof decision.client_mac==="string" && p.mac===decision.client_mac.toLowerCase();
+    const attempted=typeof env.RAZAFI_D718_SHADOW_KEY==="string" &&
+      /^[a-f0-9]{64}$/.test(env.RAZAFI_D718_SHADOW_KEY) &&
+      d722Same(d722Singleton(req,"x-razafi-d718-key"),env.RAZAFI_D718_SHADOW_KEY);
+    if(!scoped && !attempted) return noop;
+    return stage=>{
+      try {
+        if(!D728_STAGES.has(stage)) return;
+        const window=Math.floor(Date.now()/60000);
+        if(window!==d728DiagWindow){d728DiagWindow=window;d728DiagCount=0;}
+        if(d728DiagCount>=256)return;
+        ++d728DiagCount;
+        console.info("[D728_AUTH] "+stage);
+      } catch (_) { /* diagnostics must never affect V1 */ }
+    };
+  } catch (_) {return noop;}
+}
+
+function verifyProof(req,trace=()=>{}) {
   if (!D722_TRANSPORT_RELEASE_ENABLED) return null;
   try {
     if(req.secure!==true || req.method!=="POST" || req.originalUrl!==D722_AUTH_ROUTE ||
       !Buffer.isBuffer(req[D722_RAW_RADIUS]) || !req[D722_RAW_RADIUS].length ||
-      req[D722_RAW_RADIUS].length>65536 || req.headers?.["content-encoding"]!==undefined) return null;
+      req[D722_RAW_RADIUS].length>65536 || req.headers?.["content-encoding"]!==undefined) {trace("proof_transport");return null;}
     const k=process.env.RAZAFI_D722_SIGNING_KEY;
     if(typeof k!=="string" || !/^[a-f0-9]{64}$/.test(k) ||
-       k===RADIUS_API_SECRET || k===process.env.RAZAFI_D718_SHADOW_KEY) return null;
+       k===RADIUS_API_SECRET || k===process.env.RAZAFI_D718_SHADOW_KEY) {trace("proof_key");return null;}
     const ct=d722Singleton(req,"content-type");
     const aud=d722Singleton(req,"x-razafi-d722-audience");
     const kid=d722Singleton(req,"x-razafi-d722-kid");
@@ -44008,59 +44061,65 @@ function verifyProof(req) {
        peer!==D722_PEER || client!==D722_CLIENT ||
        typeof ts!=="string" || !/^\d{10}$/.test(ts) ||
        typeof nonce!=="string" || !/^[a-f0-9]{32}$/.test(nonce) ||
-       typeof sig!=="string" || !/^[a-f0-9]{64}$/.test(sig)) return null;
+       typeof sig!=="string" || !/^[a-f0-9]{64}$/.test(sig)) {trace("proof_headers");return null;}
     const rawHash=crypto.createHash("sha256").update(req[D722_RAW_RADIUS]).digest("hex");
     const canonical=Buffer.from(JSON.stringify([aud,kid,ts,nonce,req.method,req.originalUrl,peer,client,ct,rawHash]),"utf8");
     const expected=crypto.createHmac("sha256",Buffer.from(k,"hex")).update(canonical).digest("hex");
-    return d722Same(sig,expected) ? {kid,nonce,stamp:Number(ts)} : null;
-  } catch (_) { return null; }
+    if(!d722Same(sig,expected)){trace("proof_signature");return null;}
+    return {kid,nonce,stamp:Number(ts)};
+  } catch (_) {trace("proof_exception");return null; }
 }
-async function reserveProof(proof, signal) {
+async function reserveProof(proof, signal, trace=()=>{}) {
   if (!D722_TRANSPORT_RELEASE_ENABLED) return false;
   try {
     if(!signal || signal.aborted || proof?.kid!==D722_KID ||
        typeof proof.nonce!=="string" || !/^[a-f0-9]{32}$/.test(proof.nonce) ||
-       !Number.isSafeInteger(proof.stamp) || proof.stamp<1000000000 || proof.stamp>9999999999) return false;
+       !Number.isSafeInteger(proof.stamp) || proof.stamp<1000000000 || proof.stamp>9999999999) {trace("reserve_input");return false;}
     // D7.22-C: operator-approved reuse of existing server credential only.
     const key=SUPABASE_SERVICE_ROLE_KEY;
     if(typeof key!=="string" || !key.length || key.length>8192 || /[\r\n]/.test(key) ||
        key===process.env.RAZAFI_D722_SIGNING_KEY || key===process.env.RAZAFI_D718_SHADOW_KEY ||
-       key===RADIUS_API_SECRET) return false;
+       key===RADIUS_API_SECRET) {trace("reserve_credential");return false;}
     const headers={"Content-Type":"application/json","Accept":"application/json","apikey":key};
     if(/^sb_secret_[A-Za-z0-9_-]+$/.test(key)) {
       // Opaque server API keys are not JWTs.
     } else {
       const chunks=key.split(".");
-      if(chunks.length!==3 || !chunks.every(x=>/^[A-Za-z0-9_-]+$/.test(x))) return false;
+      if(chunks.length!==3 || !chunks.every(x=>/^[A-Za-z0-9_-]+$/.test(x))) {trace("reserve_credential");return false;}
       const claims=JSON.parse(Buffer.from(chunks[1],"base64url").toString("utf8"));
       if(claims?.role!=="service_role" || claims.ref!=="owqgbluagwwlopdbwvqn" ||
-         !Number.isSafeInteger(claims.exp) || claims.exp<=Math.floor(Date.now()/1000)) return false;
+         !Number.isSafeInteger(claims.exp) || claims.exp<=Math.floor(Date.now()/1000)) {trace("reserve_credential");return false;}
       headers.Authorization="Bearer "+key;
     }
     const u=new URL(SUPABASE_URL);
     if(u.protocol!=="https:" || u.hostname!=="owqgbluagwwlopdbwvqn.supabase.co" ||
-       u.port || u.username || u.password || u.pathname!=="/" || u.search || u.hash) return false;
+       u.port || u.username || u.password || u.pathname!=="/" || u.search || u.hash) {trace("reserve_target");return false;}
     const target=new URL("/rest/v1/rpc/razafi_d722_replay_reserve",u);
     const response=await fetch(target,{method:"POST",redirect:"error",cache:"no-store",signal,
       headers,body:JSON.stringify({p_kid:proof.kid,p_nonce:proof.nonce,p_stamp:proof.stamp})});
-    if(!response.ok || signal.aborted) return false;
+    if(!response.ok || signal.aborted) {trace("reserve_http");return false;}
     // Bound response size even if peer misbehaves. No logging or retry.
-    const reader=response.body?.getReader();if(!reader)return false;
+    const reader=response.body?.getReader();if(!reader){trace("reserve_response");return false;}
     let bytes=0;const parts=[];
     try {
       while(true){const x=await reader.read();if(x.done)break;
-        bytes+=x.value.byteLength;if(bytes>1024){await reader.cancel();return false;}
+        bytes+=x.value.byteLength;if(bytes>1024){await reader.cancel();trace("reserve_response");return false;}
         parts.push(Buffer.from(x.value));}
     } finally { reader.releaseLock(); }
-    return !signal.aborted && JSON.parse(Buffer.concat(parts).toString("utf8"))==="reserved";
-  } catch (_) { return false; }
+    const outcome=JSON.parse(Buffer.concat(parts).toString("utf8"));
+    if(signal.aborted){trace("reserve_input");return false;}
+    if(outcome==="reserved"){trace("reserve_ok");return true;}
+    const reason=new Map([["off","reserve_off"],["clock","reserve_clock"],["stale","reserve_stale"],
+      ["replay","reserve_replay"],["full","reserve_full"],["invalid","reserve_invalid"]]).get(outcome);
+    trace(reason || "reserve_response");return false;
+  } catch (_) {trace("reserve_exception");return false; }
 }
 
 // D7.18-B: distinct Production OFF-locked candidate, not the LAB adapter.
 // Release switch is immutable at runtime. A NEW reviewed build + separate GO
 // are required for any Shadow activation. The D79 code and guards above stay intact.
 const radiusAccountingD718Production = (() => {
-  const RELEASE_ENABLED = true;
+  const RELEASE_ENABLED = false;
   const NAS = "razafi-pool-4", PEER = "10.200.0.4";
   const POOL = "573b4f84-3c5a-4bc1-9132-27613e8ccb57";
   const CLIENT = "razafi_mikrotik_vpn";
@@ -44092,34 +44151,32 @@ const radiusAccountingD718Production = (() => {
   // Trust only the already-derived Express caller, never raw XFF fallback.
   // Real proxy provenance, secure transport, latency, independent adapter and
   // external monitoring must be verified separately before an ON build.
-  function context(req, env) {
+  function context(req, env, trace) {
     if(IS_PROD!==true || env.RAZAFI_ACCOUNTING_D79!=="OFF" ||
-       env.RAZAFI_ACCOUNTING_D718_MODE!=="MANANJARY_SHADOW") return null;
+       env.RAZAFI_ACCOUNTING_D718_MODE!=="MANANJARY_SHADOW") {trace("context_mode");return null;}
     if(req.secure!==true ||
-       !RADIUS_API_SECRET || !safeEqual(singletonHeader(req,"x-radius-secret"),RADIUS_API_SECRET)) return null;
+       !RADIUS_API_SECRET || !safeEqual(singletonHeader(req,"x-radius-secret"),RADIUS_API_SECRET)) {trace("context_v1_transport");return null;}
     const key=env.RAZAFI_D718_SHADOW_KEY;
     if(typeof key!=="string" || !/^[a-f0-9]{64}$/.test(key) || key===RADIUS_API_SECRET ||
        !safeEqual(singletonHeader(req,"x-razafi-d718-key"),key) ||
        singletonHeader(req,"x-razafi-d718-peer")!==PEER ||
-       singletonHeader(req,"x-razafi-d718-client")!==CLIENT) return null;
+       singletonHeader(req,"x-razafi-d718-client")!==CLIENT) {trace("context_shadow_header");return null;}
     const deadline=env.RAZAFI_D718_GRANT_DEADLINE_MS;
     // No production deadline default; maximum is a safety ceiling, NOT SLO.
     if(typeof deadline!=="string" || !/^[1-9][0-9]{0,3}$/.test(deadline) ||
-       Number(deadline)>1500) return null;
-    const json=env.RAZAFI_D718_SCOPE_JSON;
-    if(typeof json!=="string" || json.length>2048) return null;
-    const s=JSON.parse(json);
-    if(JSON.stringify(s)!==json) return null; // exact compact JSON; no duplicate keys
+       Number(deadline)>1500) {trace("context_deadline");return null;}
+    const s=d728ScopeJSON(env.RAZAFI_D718_SCOPE_JSON);
+    if(!s){trace("context_scope_json");return null;}
     if(!s || Array.isArray(s) || typeof s!=="object" ||
        Object.keys(s).sort().join(",")!=="code,mac,nas,voucherId" ||
-       !uuid(s.voucherId) || !str(s.code) || !mac(s.mac) || mac(s.mac)!==s.mac || s.nas!==NAS) return null;
+       !uuid(s.voucherId) || !str(s.code) || !mac(s.mac) || mac(s.mac)!==s.mac || s.nas!==NAS) {trace("context_scope_shape");return null;}
     return {scope:s,deadline:Number(deadline)};
   }
-  function issueParams(body, decision, reply, scope) {
+  function issueParams(body, decision, reply, scope, trace) {
     if(!body || typeof body!=="object" || !reply || typeof reply!=="object" ||
        Array.isArray(body) || Array.isArray(reply) ||
        Object.hasOwn(body,"Class") || Object.hasOwn(body,"reply:Class") ||
-       Object.hasOwn(reply,"reply:Class")) return null;
+       Object.hasOwn(reply,"reply:Class")) {trace("params_shape");return null;}
     if(get(body,"NAS-Identifier","nas_id")!==NAS ||
        get(body,"User-Name","username")!==scope.code ||
        mac(get(body,"Calling-Station-Id","calling_station_id"))!==scope.mac ||
@@ -44127,9 +44184,9 @@ const radiusAccountingD718Production = (() => {
        decision.entity_id!==scope.voucherId || decision.nas_id!==NAS ||
        decision.pool_id!==POOL || decision.metadata?.target_pool_id!==POOL ||
        decision.metadata?.bonus_v2!==false || decision.code!==scope.code ||
-       mac(decision.client_mac)!==scope.mac) return null;
+       mac(decision.client_mac)!==scope.mac) {trace("params_identity");return null;}
     const vector=scalar(body["Tmp-String-0"]);
-    if(typeof vector!=="string" || !/^0x[a-f0-9]{32}$/i.test(vector)) return null;
+    if(typeof vector!=="string" || !/^0x[a-f0-9]{32}$/i.test(vector)) {trace("params_vector");return null;}
     const attempt=crypto.createHash("sha256").update(JSON.stringify(["rz-auth-d717",NAS,PEER,vector.slice(2).toLowerCase()])).digest("hex");
     return {p_enabled:true,p_nas:NAS,p_attempt:attempt,p_uuid:scope.voucherId,p_code:scope.code,p_mac:scope.mac};
   }
@@ -44137,32 +44194,39 @@ const radiusAccountingD718Production = (() => {
     // No environment, request, body, secret, RPC, timer or network read while OFF.
     if(!RELEASE_ENABLED) return reply;
     let timer;
+    const trace=d728MakeTrace(req,decision,process.env);
     try {
-      if(!client || inFlight!==0) return reply;
-      const c=context(req,process.env);
+      trace("backend_enter");
+      if(!req.headers?.["x-razafi-d718-key"])trace("adapter_headers_absent");
+      if(!client || inFlight!==0) {trace("grant_busy");return reply;}
+      const c=context(req,process.env,trace);
       if(!c) return reply;
-      const p=issueParams(req.body,decision,reply,c.scope);
+      let p;
+      try{p=issueParams(req.body,decision,reply,c.scope,trace);}
+      catch(_){trace("params_exception");return reply;}
       if(!p) return reply;
-      const proof=verifyProof(req);
+      const proof=verifyProof(req,trace);
       if(!proof) return reply;
       const end=performance.now()+c.deadline;
       const controller=new AbortController();
       ++inFlight;
       const task=Promise.resolve().then(async()=>{
-        if(!await reserveProof(proof,controller.signal) || controller.signal.aborted || performance.now()>=end) return null;
+        if(!await reserveProof(proof,controller.signal,trace)) return null;
+        if(controller.signal.aborted || performance.now()>=end){trace("grant_deadline");return null;}
         return client.schema("public").rpc("razafi_d717_issue",p).abortSignal(controller.signal);
       })
         .finally(()=>{--inFlight;});
       const answer=await Promise.race([task,new Promise((_,reject)=>{
         timer=setTimeout(()=>{controller.abort();reject(Error("grant_timeout"));},c.deadline);
       })]);
-      if(controller.signal.aborted || performance.now()>=end) return reply;
+      if(controller.signal.aborted || performance.now()>=end) {trace("grant_deadline");return reply;}
       const r=Array.isArray(answer?.data)&&answer.data.length===1?answer.data[0]:null;
       if(answer?.error||r?.outcome!=="issued"||typeof r.class_hex!=="string"||
-         !/^727a313a(?:3[0-9]|6[1-6]){32}$/.test(r.class_hex))return reply;
+         !/^727a313a(?:3[0-9]|6[1-6]){32}$/.test(r.class_hex)){trace("grant_response");return reply;}
+      trace("grant_issued");
       return {...reply,"reply:Class":{op:":=",value:["0x"+r.class_hex]}};
     } catch (_) {
-      return reply; // established V1 decision always wins
+      trace("grant_exception");return reply; // established V1 decision always wins
     } finally {if(timer!==undefined)clearTimeout(timer);}
   }
   return Object.freeze({releaseEnabled:RELEASE_ENABLED,afterV1Accept});
