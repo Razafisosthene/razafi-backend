@@ -17982,7 +17982,7 @@ app.get("/api/admin/_ping", requireAdmin, (req, res) => {
 
 app.set("trust proxy", 1);
 // D7.22-A.4 staging: immutable OFF. No byte retention while locked.
-const D722_TRANSPORT_RELEASE_ENABLED = false;
+const D722_TRANSPORT_RELEASE_ENABLED = true;
 const D722_RAW_RADIUS = Symbol("d722 authorization body");
 function d722ParseOptions() {
   if (!D722_TRANSPORT_RELEASE_ENABLED) return { limit: "2mb" };
@@ -44119,7 +44119,7 @@ async function reserveProof(proof, signal, trace=()=>{}) {
 // Release switch is immutable at runtime. A NEW reviewed build + separate GO
 // are required for any Shadow activation. The D79 code and guards above stay intact.
 const radiusAccountingD718Production = (() => {
-  const RELEASE_ENABLED = false;
+  const RELEASE_ENABLED = true;
   const NAS = "razafi-pool-4", PEER = "10.200.0.4";
   const POOL = "573b4f84-3c5a-4bc1-9132-27613e8ccb57";
   const CLIENT = "razafi_mikrotik_vpn";
