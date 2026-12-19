@@ -2,6 +2,7 @@
 // ---------------------------------------------------------------------------
 
 import express from "express";
+import d732Remote from "./accounting-d732/remote.cjs";
 import { registerSmartQosTelemetryBackendV1 } from "./smart-qos-v1/telemetry-backend.mjs";
 import { registerF84IdentityBackend } from "./smart-qos-f84/identity-backend.mjs";
 import PDFDocument from "pdfkit";
@@ -17994,6 +17995,12 @@ function d722ParseOptions() {
     }
   }};
 }
+// D732: early dedicated scoped endpoint; existing V1 routes unchanged.
+d732Remote.register(app,express,rateLimit,process.env,async (params,signal)=>{
+  if(IS_PROD!==true || !supabase) return null;
+  const r=await supabase.schema("public").rpc("razafi_d732_receive",params).abortSignal(signal);
+  return r.error?null:r.data;
+});
 app.use(express.json(d722ParseOptions()));
 app.use(cookieParser());
 app.use(express.urlencoded({ extended: true, limit: "2mb" }));
