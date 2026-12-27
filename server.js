@@ -3,6 +3,8 @@
 
 import express from "express";
 import d732Remote from "./accounting-d732/remote.cjs";
+import d736Remote from "./accounting-d736/remote.cjs";
+import d736Auth from "./accounting-d736/auth.cjs";
 import { registerSmartQosTelemetryBackendV1 } from "./smart-qos-v1/telemetry-backend.mjs";
 import { registerF84IdentityBackend } from "./smart-qos-f84/identity-backend.mjs";
 import PDFDocument from "pdfkit";
@@ -17999,6 +18001,12 @@ function d722ParseOptions() {
 d732Remote.register(app,express,rateLimit,process.env,async (params,signal)=>{
   if(IS_PROD!==true || !supabase) return null;
   const r=await supabase.schema("public").rpc("razafi_d732_receive",params).abortSignal(signal);
+  return r.error?null:r.data;
+});
+// D736 candidate: private witness route only; OFF gate and all V1 routes unchanged.
+d736Remote.register(app,express,rateLimit,process.env,async (params,signal)=>{
+  if(IS_PROD!==true || !supabase) return null;
+  const r=await supabase.schema("public").rpc("razafi_d736_receive",params).abortSignal(signal);
   return r.error?null:r.data;
 });
 app.use(express.json(d722ParseOptions()));
@@ -44303,6 +44311,15 @@ app.post("/api/radius/authorize", async (req, res) => {
       // D7.18-B hard OFF; no async call and no extra decision while locked.
       if (radiusAccountingD718Production.releaseEnabled) {
         try { replyExtra = await radiusAccountingD718Production.afterV1Accept(req, supabase, {...auditExtra, accepted:true, code:voucherCode}, replyExtra); } catch (_) { /* never change V1 */ }
+      }
+      if (IS_PROD===true && process.env.RAZAFI_D736_AUTH==="ON") {
+        try {
+          replyExtra=await d736Auth.afterV1Accept(req,req[D722_RAW_RADIUS],RADIUS_API_SECRET,{...auditExtra,accepted:true,code:voucherCode},replyExtra,async(params,signal)=>{
+            if(!supabase)return null;
+            const r=await supabase.schema("public").rpc("razafi_d736_issue",params).abortSignal(signal);
+            return !r.error&&Array.isArray(r.data)&&r.data.length===1?r.data[0]:null;
+          });
+        } catch (_) { /* never change V1 decision */ }
       }
       return res.status(200).json({
         "control:Auth-Type": "Accept",
