@@ -5,6 +5,8 @@ import express from "express";
 import d732Remote from "./accounting-d732/remote.cjs";
 import d736Remote from "./accounting-d736/remote.cjs";
 import d736Auth from "./accounting-d736/auth.cjs";
+import d737Authority from "./accounting-d737/authority.cjs";
+const d737Scope = d737Authority.config(process.env);
 import { registerSmartQosTelemetryBackendV1 } from "./smart-qos-v1/telemetry-backend.mjs";
 import { registerF84IdentityBackend } from "./smart-qos-f84/identity-backend.mjs";
 import PDFDocument from "pdfkit";
@@ -44286,7 +44288,20 @@ app.post("/api/radius/authorize", async (req, res) => {
     };
 
     const sendAccept = async (voucherCode, sessionTimeoutSeconds, auditExtra = {}, replyExtra = {}) => {
-      const st = Math.max(1, Math.floor(Number(sessionTimeoutSeconds) || 0));
+      let st = Math.max(1, Math.floor(Number(sessionTimeoutSeconds) || 0));
+      const d737Target = d737Authority.matches(d737Scope, voucherCode, auditExtra.entity_id);
+      if (d737Target) {
+        // Scope-specific admission: a missing Class/receipt grant is not a V1 fallback.
+        const decision = {...auditExtra, accepted:true, code:voucherCode};
+        const a = await d737Authority.authorize(d737Scope, req, req[D722_RAW_RADIUS], RADIUS_API_SECRET,
+          decision, replyExtra, st, async (params, signal) => {
+            if (!supabase) return null;
+            const r = await supabase.schema("public").rpc("razafi_d737_issue",params).abortSignal(signal);
+            return !r.error&&Array.isArray(r.data)&&r.data.length===1?r.data[0]:null;
+          });
+        if (!a) return sendReject("accounting_v2_not_ready", auditExtra);
+        replyExtra=a.reply; st=a.timeout;
+      }
       try {
         if (typeof insertAudit === "function") {
           await insertAudit({
@@ -44307,6 +44322,7 @@ app.post("/api/radius/authorize", async (req, res) => {
           });
         }
       } catch (_) {}
+      if (!d737Target) {
       try { replyExtra = await radiusAccountingD79.issue(req, supabase, {...auditExtra, code: voucherCode}, replyExtra); } catch (_) { console.warn("[radius-d79] issue_failed"); }
       // D7.18-B hard OFF; no async call and no extra decision while locked.
       if (radiusAccountingD718Production.releaseEnabled) {
@@ -44320,6 +44336,7 @@ app.post("/api/radius/authorize", async (req, res) => {
             return !r.error&&Array.isArray(r.data)&&r.data.length===1?r.data[0]:null;
           });
         } catch (_) { /* never change V1 decision */ }
+      }
       }
       return res.status(200).json({
         "control:Auth-Type": "Accept",
@@ -45213,6 +45230,20 @@ app.post("/api/radius/accounting", async (req, res) => {
     const terminateCause = String(v(b["Acct-Terminate-Cause"] ?? b.acct_terminate_cause ?? "") || "");
 
     const sessionTime = Number(v(b["Acct-Session-Time"] ?? b.acct_session_time ?? 0) || 0) || 0;
+
+    if (d737Authority.matches(d737Scope, voucherCode, null)) {
+      // The sealed D736 transaction is the only byte writer for this voucher.
+      // Do not run the V1 delta, aggregation, status, bonus or CoA path.
+      const response = await d737Authority.accounting(d737Scope, {
+        code:voucherCode, nas:nasId, mac:callingStationId, sid:acctSessionId,
+        kind:statusType, sessionTime, terminateCause, calledStationId, framedIp, mikrotikHostIp
+      }, async (params, signal) => {
+        if (!supabase) return null;
+        const r=await supabase.schema("public").rpc("razafi_d737_accounting",params).abortSignal(signal);
+        return r.error?null:r.data;
+      });
+      return res.status(200).json(response);
+    }
 
     // Counters (32-bit) + gigawords (high 32-bit). Use BigInt to be safe.
     const inOct = BigInt(Number(v(b["Acct-Input-Octets"] ?? b.acct_input_octets ?? 0) || 0) || 0);
