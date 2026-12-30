@@ -7,6 +7,28 @@ import d736Remote from "./accounting-d736/remote.cjs";
 import d736Auth from "./accounting-d736/auth.cjs";
 import d737Authority from "./accounting-d737/authority.cjs";
 const d737Scope = d737Authority.config(process.env);
+import d738Authority from "./accounting-d738/authority.cjs";
+const d738Mode = d738Authority.config({...process.env, RAZAFI_D738_AUTHORITY:"OFF"}); // D738G physical install-only lock
+import d738V1Guard from "./accounting-d738/v1_guard.cjs";
+const d738Tracking = d738V1Guard.config({...process.env, RAZAFI_D738_V1_TRACKING:"OFF"}); // D738G physical install-only lock
+if (d738Mode && !d738Tracking) throw new Error("D738F authority requires tracking");
+const d738Wrap = (kind, handler) => d738V1Guard.wrap(d738Tracking,kind,handler,{
+  allowed:req=>isAllowedRadiusCaller(req),
+  allowV2:!!d738Mode,
+  rpc:async(name,args)=>{
+    if(!supabase)return null;
+    const r=await supabase.schema("public").rpc(name,args).abortSignal(AbortSignal.timeout(1400));
+    if(r.error)return null;return r.data;
+  },
+  log:msg=>console.warn(msg)
+});
+async function d738Owner(code,id,admission=false) {
+  return d738Authority.lookup(d738Mode,code,id,async (params,signal)=>{
+    if(!supabase)return null;
+    const r=await supabase.schema("public").rpc(admission?"razafi_d738_authorize_route":"razafi_d738_route",params).abortSignal(signal);
+    return !r.error&&Array.isArray(r.data)&&r.data.length===1?r.data[0]:null;
+  });
+}
 import { registerSmartQosTelemetryBackendV1 } from "./smart-qos-v1/telemetry-backend.mjs";
 import { registerF84IdentityBackend } from "./smart-qos-f84/identity-backend.mjs";
 import PDFDocument from "pdfkit";
@@ -44249,7 +44271,7 @@ const radiusAccountingD718Production = (() => {
   return Object.freeze({releaseEnabled:RELEASE_ENABLED,afterV1Accept});
 })();
 
-app.post("/api/radius/authorize", async (req, res) => {
+app.post("/api/radius/authorize", d738Wrap("authorize", async (req, res) => {
   try {
 
     // IMPORTANT (MikroTik Hotspot CHAP):
@@ -44289,6 +44311,19 @@ app.post("/api/radius/authorize", async (req, res) => {
 
     const sendAccept = async (voucherCode, sessionTimeoutSeconds, auditExtra = {}, replyExtra = {}) => {
       let st = Math.max(1, Math.floor(Number(sessionTimeoutSeconds) || 0));
+      const d738OwnerRoute = d738Mode?await d738Owner(voucherCode,auditExtra.entity_id,true):{route:"v1"};
+      if (!d738V1Guard.routeMatches(req,d738OwnerRoute.route)) return sendReject("accounting_transition_hold",auditExtra);
+      const d738Target = d738OwnerRoute.route !== "v1";
+      if (d738Target) {
+        const a=await d738Authority.authorize(d738OwnerRoute,req,req[D722_RAW_RADIUS],RADIUS_API_SECRET,
+          {...auditExtra,accepted:true,code:voucherCode},replyExtra,st,async(params,signal)=>{
+            if(!supabase)return null;
+            const r=await supabase.schema("public").rpc("razafi_d738_issue_controlled",params).abortSignal(signal);
+            return !r.error&&Array.isArray(r.data)&&r.data.length===1?r.data[0]:null;
+          });
+        if(!a)return sendReject("accounting_v2_not_ready",auditExtra);
+        replyExtra=a.reply;st=a.timeout;
+      }
       const d737Target = d737Authority.matches(d737Scope, voucherCode, auditExtra.entity_id);
       if (d737Target) {
         // Scope-specific admission: a missing Class/receipt grant is not a V1 fallback.
@@ -44322,7 +44357,7 @@ app.post("/api/radius/authorize", async (req, res) => {
           });
         }
       } catch (_) {}
-      if (!d737Target) {
+      if (!d737Target && !d738Target) {
       try { replyExtra = await radiusAccountingD79.issue(req, supabase, {...auditExtra, code: voucherCode}, replyExtra); } catch (_) { console.warn("[radius-d79] issue_failed"); }
       // D7.18-B hard OFF; no async call and no extra decision while locked.
       if (radiusAccountingD718Production.releaseEnabled) {
@@ -45194,8 +45229,8 @@ const bonusBytes = 0;
     // still return 200 to avoid "server not responding"
     return res.status(200).json({ "control:Auth-Type": "Reject" });
   }
-});
-app.post("/api/radius/accounting", async (req, res) => {
+}));
+app.post("/api/radius/accounting", d738Wrap("accounting", async (req, res) => {
   // SYSTEM 3 ONLY (RADIUS accounting via rlm_rest)
   // Goals:
   // - Store per-(nas_id, acct_session_id) last totals (delta-safe)
@@ -45231,6 +45266,19 @@ app.post("/api/radius/accounting", async (req, res) => {
 
     const sessionTime = Number(v(b["Acct-Session-Time"] ?? b.acct_session_time ?? 0) || 0) || 0;
 
+    const d738OwnerRoute=d738Mode?await d738Owner(voucherCode,null):{route:"v1"};
+    if(!d738V1Guard.routeMatches(req,d738OwnerRoute.route))return res.status(503).json({});
+    if(d738OwnerRoute.route!=="v1"){
+      const response=await d738Authority.accounting(d738OwnerRoute,{
+        code:voucherCode,nas:nasId,mac:callingStationId,sid:acctSessionId,kind:statusType,
+        sessionTime,terminateCause,calledStationId,framedIp,mikrotikHostIp
+      },async(params,signal)=>{
+        if(!supabase)return null;
+        const r=await supabase.schema("public").rpc("razafi_d738_accounting",params).abortSignal(signal);
+        return r.error?null:r.data;
+      });
+      return response===null?res.status(503).json({}):res.status(200).json(response);
+    }
     if (d737Authority.matches(d737Scope, voucherCode, null)) {
       // The sealed D736 transaction is the only byte writer for this voucher.
       // Do not run the V1 delta, aggregation, status, bonus or CoA path.
@@ -45770,7 +45818,7 @@ app.post("/api/radius/accounting", async (req, res) => {
     console.log("[radius][accounting] fatal error", e);
     return res.status(200).json({});
   }
-});
+}));
 
 
 
